@@ -1,0 +1,12 @@
+# Build output and local logs (never commit artifacts)
+/target/
+*.log
+.env
+.env.*
+
+# Editor and OS noise
+.idea/
+.vscode/
+*.swp
+Thumbs.db
+desktop.ini

@@ -1,0 +1,76 @@
+[package]
+name = "niwami2"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+description = "Niwami2 - a fresh, Windows-first WhatsApp desktop client (Phase 1 MVP)"
+keywords = ["whatsapp", "chat", "egui", "messaging"]
+categories = ["gui"]
+
+[lib]
+name = "niwami2"
+path = "src/lib.rs"
+
+[[bin]]
+name = "niwami2"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.5", features = ["derive"] }
+log = "0.4"
+env_logger = "0.11"
+directories = "6"
+
+# UI: same egui 0.38 fork as the reference so the local toolchain cache is reused.
+eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "glow", "default_fonts", "links", "wayland", "x11"] }
+egui = { version = "0.38.0", features = ["monochrome_emoji_fonts"] }
+
+# WhatsApp protocol: the pinned revision already present in the local cargo cache.
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "8d17998a49e08ffbc3d7ff24ba0df88819928572", default-features = false, features = ["sqlite-storage", "tokio-transport", "tokio-runtime", "ureq-client", "tokio-native", "ring"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+
+# Local archive: SQLCipher-encrypted SQLite.
+rusqlite = { version = "0.43", features = ["bundled-sqlcipher-vendored-openssl"] }
+keyring-core = "1"
+getrandom = "0.4"
+zeroize = "1"
+sha2 = "0.11"
+
+# QR rendering and local time formatting.
+qrcode = { version = "0.14", default-features = false }
+jiff = "1.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-native-keyring-store = { version = "1.1", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"
+
+[patch.crates-io]
+ecolor = { git = "https://github.com/crmne/egui", rev = "2df0f7e8e0ceaf0437986a3a7f4f2a8fc8dcefd2" }
+eframe = { git = "https://github.com/crmne/egui", rev = "2df0f7e8e0ceaf0437986a3a7f4f2a8fc8dcefd2" }
+egui = { git = "https://github.com/crmne/egui", rev = "2df0f7e8e0ceaf0437986a3a7f4f2a8fc8dcefd2" }
+egui-wgpu = { git = "https://github.com/crmne/egui", rev = "2df0f7e8e0ceaf0437986a3a7f4f2a8fc8dcefd2" }
+egui-winit = { git = "https://github.com/crmne/egui", rev = "2df0f7e8e0ceaf0437986a3a7f4f2a8fc8dcefd2" }
+egui_glow = { git = "https://github.com/crmne/egui", rev = "2df0f7e8e0ceaf0437986a3a7f4f2a8fc8dcefd2" }
+emath = { git = "https://github.com/crmne/egui", rev = "2df0f7e8e0ceaf0437986a3a7f4f2a8fc8dcefd2" }
+epaint = { git = "https://github.com/crmne/egui", rev = "2df0f7e8e0ceaf0437986a3a7f4f2a8fc8dcefd2" }
+epaint_default_fonts = { git = "https://github.com/crmne/egui", rev = "2df0f7e8e0ceaf0437986a3a7f4f2a8fc8dcefd2" }
+winit = { git = "https://github.com/crmne/winit", rev = "6da77fa582d4945fc5f0843e835cee8a963c1789" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.build-override]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2

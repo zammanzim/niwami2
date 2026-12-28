@@ -1,0 +1,3 @@
+[env]
+# Match the reference build of the patched egui fork.
+FASTFRAME_EGUI_BIDI = "1"
