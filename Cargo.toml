@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
-description = "Niwami2 - a fresh, Windows-first WhatsApp desktop client (Phase 1 MVP)"
+description = "Niwami2 - a fresh, Windows-first WhatsApp desktop client"
 keywords = ["whatsapp", "chat", "egui", "messaging"]
 categories = ["gui"]
 
@@ -42,8 +42,15 @@ sha2 = "0.11"
 qrcode = { version = "0.14", default-features = false }
 jiff = "1.0"
 
+# Media metadata (stored as JSON), cache keys and image thumbnails/previews.
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-native-keyring-store = { version = "1.1", default-features = false }
+rfd = { version = "0.17", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

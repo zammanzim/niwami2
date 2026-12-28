@@ -9,7 +9,7 @@ use niwami2::app::App;
 use niwami2::backend::{Backend, Waker};
 use niwami2::paths::AppPaths;
 
-/// A lightweight WhatsApp desktop client for Windows (Phase 1 MVP).
+/// A lightweight WhatsApp desktop client for Windows.
 #[derive(Debug, Parser)]
 #[command(name = "niwami2", version, about)]
 struct Cli {

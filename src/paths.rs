@@ -57,6 +57,11 @@ impl AppPaths {
         self.account_dir().join("archive.db")
     }
 
+    /// Downloaded media, thumbnails and files sent from this PC.
+    pub fn media_dir(&self) -> PathBuf {
+        self.account_dir().join("media")
+    }
+
     pub fn ensure(&self) -> Result<()> {
         std::fs::create_dir_all(self.account_dir())
             .with_context(|| format!("Tidak dapat membuat folder data {}", self.root.display()))
@@ -73,5 +78,6 @@ mod tests {
         assert_eq!(paths.account_dir(), paths.root().join("account"));
         assert!(paths.device_store_path().ends_with("account/device.db"));
         assert!(paths.archive_path().ends_with("account/archive.db"));
+        assert_eq!(paths.media_dir(), paths.account_dir().join("media"));
     }
 }

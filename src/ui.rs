@@ -3,6 +3,7 @@
 pub mod chats;
 pub mod conversation;
 pub mod login;
+pub mod media;
 pub mod qr;
 pub mod theme;
 
@@ -165,7 +166,7 @@ fn logout_modal(app: &mut App, ctx: &egui::Context) {
         ui.add_space(8.0);
         ui.label(
             RichText::new(
-                "Sesi WhatsApp di komputer ini akan dihapus beserta arsip chat lokal. Anda perlu memindai kode QR lagi untuk menautkan ulang.",
+                "Sesi WhatsApp di komputer ini akan dihapus beserta arsip chat dan berkas media lokal. Anda perlu memindai kode QR lagi untuk menautkan ulang.",
             )
             .size(13.5)
             .color(p.secondary),

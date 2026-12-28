@@ -3,6 +3,11 @@
 //! The UI never touches the archive or the network directly: it renders this
 //! data, produces [`Action`]s, and receives new state through [`Event`]s.
 
+use std::path::PathBuf;
+
+pub use crate::media::MediaKind;
+use crate::media::MediaSource;
+
 /// Connection / pairing state shown to the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkState {
@@ -100,6 +105,70 @@ impl MessageStatus {
     }
 }
 
+/// Availability of a media message's file in the local cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaState {
+    /// The file can be downloaded from WhatsApp but is not cached yet.
+    Remote,
+    /// A download is running in the worker.
+    Downloading,
+    /// The file is in the local cache and can be opened.
+    Downloaded,
+    /// The last download attempt failed.
+    Failed,
+    /// An outgoing file is still being uploaded and sent.
+    Uploading,
+    /// There is no usable CDN reference (for example a failed upload).
+    Unavailable,
+}
+
+/// Display data for one media message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaView {
+    pub kind: MediaKind,
+    pub file_name: String,
+    pub mimetype: String,
+    /// Plaintext size in bytes as reported by the sender's message.
+    pub size: u64,
+    pub width: u32,
+    pub height: u32,
+    pub duration_secs: u32,
+    pub caption: String,
+    pub state: MediaState,
+    /// Cached small preview image (JPEG or PNG bytes in an `.img` file).
+    pub thumbnail: Option<PathBuf>,
+    /// Cached full file once downloaded or sent from this PC.
+    pub local_path: Option<PathBuf>,
+    /// Whether the CDN reference and size limit allow downloading.
+    pub downloadable: bool,
+}
+
+impl MediaView {
+    /// Builds the archive-level view of a media descriptor before cache paths
+    /// and transfer state are known.
+    pub fn from_source(source: MediaSource) -> Self {
+        let downloadable = source.downloadable();
+        Self {
+            kind: source.kind,
+            file_name: source.file_name,
+            mimetype: source.mimetype,
+            size: source.file_length,
+            width: source.width,
+            height: source.height,
+            duration_secs: source.duration_secs,
+            caption: source.caption,
+            state: if downloadable {
+                MediaState::Remote
+            } else {
+                MediaState::Unavailable
+            },
+            thumbnail: None,
+            local_path: None,
+            downloadable,
+        }
+    }
+}
+
 /// A message bubble in the open conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageView {
@@ -111,8 +180,12 @@ pub struct MessageView {
     pub sender_name: String,
     pub from_me: bool,
     pub timestamp: i64,
+    /// `text`, `image`, `video`, `audio`, `document`, `sticker`, ...
+    pub kind: String,
     pub body: String,
     pub status: MessageStatus,
+    /// Media metadata when the message carries a media descriptor.
+    pub media: Option<MediaView>,
 }
 
 /// User intent produced by the UI and applied by the application layer.
@@ -124,6 +197,16 @@ pub enum Action {
     SendText { chat_id: String, text: String },
     /// Try sending a failed outgoing message again.
     Resend { chat_id: String, message_id: String },
+    /// Download a media message into the local cache.
+    DownloadMedia { chat_id: String, message_id: String },
+    /// Send a local photo or document to the given chat with an optional caption.
+    SendMedia {
+        chat_id: String,
+        path: PathBuf,
+        caption: String,
+    },
+    /// Open a cached media file with the default Windows application.
+    OpenPath(PathBuf),
     /// Copy text to the clipboard.
     Copy(String),
     /// Ask for confirmation before unlinking the account.

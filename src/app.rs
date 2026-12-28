@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use crate::backend::{Backend, Waker};
 use crate::model::{Action, ChatSummary, Event, LinkState, Me, MessageView};
+use crate::ui::media::MediaCache;
 use crate::ui::theme;
 
 /// How long the "history synced" note stays visible after reaching 100%.
@@ -40,6 +41,8 @@ pub struct App {
     pub scroll_to_bottom: bool,
     /// Focus the composer on the next frame.
     pub focus_composer: bool,
+    /// Decoded thumbnails and full images for the open conversation.
+    pub media_cache: MediaCache,
     actions: Vec<Action>,
 }
 
@@ -63,6 +66,7 @@ impl App {
             logging_out: false,
             scroll_to_bottom: false,
             focus_composer: false,
+            media_cache: MediaCache::default(),
             actions: Vec::new(),
         }
     }
@@ -109,6 +113,7 @@ impl App {
             Event::ChatClosed => {
                 self.active_chat = None;
                 self.messages.clear();
+                self.media_cache.clear();
                 self.draft.clear();
                 self.search.clear();
                 self.confirm_logout = false;
@@ -149,6 +154,7 @@ impl App {
                 }
                 self.active_chat = Some(chat_id.clone());
                 self.messages.clear();
+                self.media_cache.clear();
                 self.draft.clear();
                 self.scroll_to_bottom = true;
                 self.focus_composer = true;
@@ -173,6 +179,45 @@ impl App {
                     chat_id,
                     message_id,
                 });
+            }
+            Action::DownloadMedia {
+                chat_id,
+                message_id,
+            } => {
+                // The worker emits a fresh conversation snapshot as soon as
+                // the download starts, which flips the button to a spinner.
+                self.backend.dispatch(&Action::DownloadMedia {
+                    chat_id,
+                    message_id,
+                });
+            }
+            Action::SendMedia {
+                chat_id,
+                path,
+                caption,
+            } => {
+                // Catch empty or oversized files before clearing the draft so
+                // the caption is not lost when the worker rejects the upload.
+                if let Err(message) = crate::media::prepare_upload(&path) {
+                    self.error = Some(message.to_owned());
+                    return;
+                }
+                let caption = caption.trim().to_owned();
+                if self.active_chat.as_deref() == Some(chat_id.as_str()) {
+                    self.draft.clear();
+                    self.scroll_to_bottom = true;
+                }
+                self.backend.dispatch(&Action::SendMedia {
+                    chat_id,
+                    path,
+                    caption,
+                });
+            }
+            Action::OpenPath(path) => {
+                if let Err(error) = crate::util::open_path(&path) {
+                    log::warn!("berkas media tidak dapat dibuka: {error}");
+                    self.error = Some("Berkas tidak dapat dibuka".to_owned());
+                }
             }
             Action::Copy(text) => ctx.copy_text(text),
             Action::AskLogout => self.confirm_logout = true,

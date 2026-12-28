@@ -1,9 +1,9 @@
 ﻿//! SQLCipher-encrypted local chat archive.
 //!
 //! Only the worker opens this archive. Everything is stored in one SQLite
-//! database encrypted with the key from [`encryption`]; the schema is small
-//! and deliberately Phase 1 shaped (chats, messages, contact names, LID
-//! mappings, and a key/value metadata table).
+//! database encrypted with the key from [`encryption`]: chats, messages,
+//! media descriptors, contact names, LID mappings, and a key/value metadata
+//! table.
 
 pub mod encryption;
 
@@ -17,9 +17,11 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::model::{MessageStatus, MessageView};
+use crate::media::MediaSource;
+use crate::model::{MediaView, MessageStatus, MessageView};
 
-const SCHEMA_VERSION: i64 = 1;
+/// Schema history: v1 (Phase 1) messages/chats/contacts, v2 (Phase 2) media.
+const SCHEMA_VERSION: i64 = 2;
 
 /// The encrypted archive connection. Every method takes `&self`; callers use
 /// [`Archive::in_transaction`] to group writes.
@@ -53,6 +55,8 @@ pub struct NewMessage {
     pub kind: String,
     pub body: String,
     pub status: MessageStatus,
+    /// Serialized [`MediaSource`] descriptor for media messages.
+    pub media: Option<String>,
 }
 
 /// Chat-level metadata recovered from a history sync conversation.
@@ -145,7 +149,13 @@ impl Archive {
                  );
                  CREATE INDEX IF NOT EXISTS messages_by_chat_time
                      ON messages (chat_id, timestamp DESC);
-                 PRAGMA user_version = 1;
+                 CREATE TABLE IF NOT EXISTS media (
+                     chat_id TEXT NOT NULL,
+                     message_id TEXT NOT NULL,
+                     descriptor TEXT NOT NULL,
+                     PRIMARY KEY (chat_id, message_id)
+                 ) WITHOUT ROWID;
+                 PRAGMA user_version = 2;
                  COMMIT;",
             )
             .context("Tidak dapat menyiapkan skema arsip")?;
@@ -372,15 +382,44 @@ impl Archive {
                 ],
             )
             .context("Tidak dapat menyimpan pesan")?;
-        if inserted > 0 && bump_unread && !message.from_me {
-            self.conn
-                .execute(
-                    "UPDATE chats SET unread = unread + 1 WHERE id = ?1",
-                    params![message.chat_id],
-                )
-                .context("Tidak dapat memperbarui jumlah belum dibaca")?;
+        if inserted > 0 {
+            if let Some(descriptor) = &message.media {
+                self.insert_media(&message.chat_id, &message.id, descriptor)?;
+            }
+            if bump_unread && !message.from_me {
+                self.conn
+                    .execute(
+                        "UPDATE chats SET unread = unread + 1 WHERE id = ?1",
+                        params![message.chat_id],
+                    )
+                    .context("Tidak dapat memperbarui jumlah belum dibaca")?;
+            }
         }
         Ok(inserted > 0)
+    }
+
+    /// Stores (or refreshes) the media descriptor of one message. Outgoing
+    /// media starts with a provisional descriptor and is updated after upload.
+    pub fn insert_media(&self, chat_id: &str, message_id: &str, descriptor: &str) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO media (chat_id, message_id, descriptor) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(chat_id, message_id) DO UPDATE SET descriptor = excluded.descriptor",
+                params![chat_id, message_id, descriptor],
+            )
+            .context("Tidak dapat menyimpan deskriptor media")?;
+        Ok(())
+    }
+
+    pub fn media_descriptor(&self, chat_id: &str, message_id: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT descriptor FROM media WHERE chat_id = ?1 AND message_id = ?2",
+                params![chat_id, message_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("Tidak dapat membaca deskriptor media")
     }
 
     /// The newest `limit` messages of a chat in chronological order.
@@ -388,29 +427,39 @@ impl Archive {
         let mut statement = self
             .conn
             .prepare(
-                "SELECT rid, id, chat_id, sender, sender_name, from_me, timestamp, body, status
+                "SELECT m.id, m.chat_id, m.sender, m.sender_name, m.from_me, m.timestamp,
+                        m.kind, m.body, m.status, md.descriptor
                  FROM (
                      SELECT rowid AS rid, id, chat_id, sender, sender_name, from_me,
-                            timestamp, body, status
+                            timestamp, kind, body, status
                      FROM messages
                      WHERE chat_id = ?1
                      ORDER BY timestamp DESC, rowid DESC
                      LIMIT ?2
-                 )
-                 ORDER BY timestamp ASC, rid ASC",
+                 ) AS m
+                 LEFT JOIN media AS md
+                     ON md.chat_id = m.chat_id AND md.message_id = m.id
+                 ORDER BY m.timestamp ASC, m.rid ASC",
             )
             .context("Tidak dapat membaca pesan")?;
         let rows = statement
             .query_map(params![chat_id, limit], |row| {
+                let descriptor: Option<String> = row.get(9)?;
+                let media = descriptor
+                    .as_deref()
+                    .and_then(MediaSource::from_json)
+                    .map(MediaView::from_source);
                 Ok(MessageView {
-                    id: row.get(1)?,
-                    chat_id: row.get(2)?,
-                    sender: row.get(3)?,
-                    sender_name: row.get(4)?,
-                    from_me: row.get::<_, i64>(5)? != 0,
-                    timestamp: row.get(6)?,
+                    id: row.get(0)?,
+                    chat_id: row.get(1)?,
+                    sender: row.get(2)?,
+                    sender_name: row.get(3)?,
+                    from_me: row.get::<_, i64>(4)? != 0,
+                    timestamp: row.get(5)?,
+                    kind: row.get(6)?,
                     body: row.get(7)?,
                     status: MessageStatus::from_db(&row.get::<_, String>(8)?),
+                    media,
                 })
             })
             .context("Tidak dapat membaca pesan")?;
@@ -518,6 +567,7 @@ impl Archive {
         self.conn
             .execute_batch(
                 "BEGIN IMMEDIATE;
+                 DELETE FROM media;
                  DELETE FROM messages;
                  DELETE FROM chats;
                  DELETE FROM contacts;
@@ -555,6 +605,24 @@ mod tests {
             } else {
                 MessageStatus::Sent
             },
+            media: None,
+        }
+    }
+
+    fn sample_source() -> MediaSource {
+        MediaSource {
+            kind: crate::media::MediaKind::Image,
+            direct_path: "/v/t62.7118-24/abc".to_owned(),
+            media_key: vec![7; 32],
+            file_sha256: vec![8; 32],
+            file_enc_sha256: vec![9; 32],
+            file_length: 2_048,
+            mimetype: "image/jpeg".to_owned(),
+            file_name: String::new(),
+            caption: "pantai".to_owned(),
+            width: 800,
+            height: 600,
+            duration_secs: 0,
         }
     }
 
@@ -687,6 +755,108 @@ mod tests {
         assert_eq!(record[0].name, "Keluarga");
         assert_eq!(record[0].unread, 0);
         assert!(record[0].pinned);
+    }
+
+    #[test]
+    fn media_descriptors_join_messages_and_survive_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.db");
+        let archive = Archive::open_with_key(&path, &KEY).unwrap();
+        archive.ensure_chat("628111@s.whatsapp.net", false).unwrap();
+
+        let mut image = sample_message("img-1", false, 100, "[Foto] pantai");
+        image.kind = "image".to_owned();
+        image.media = Some(sample_source().to_json());
+        assert!(archive.insert_message(&image, true).unwrap());
+        // A text message has no media row.
+        assert!(
+            archive
+                .insert_message(&sample_message("txt-1", false, 200, "halo"), true)
+                .unwrap()
+        );
+
+        let messages = archive
+            .messages_for_chat("628111@s.whatsapp.net", 50)
+            .unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].kind, "image");
+        let media = messages[0].media.as_ref().expect("media view");
+        assert_eq!(media.caption, "pantai");
+        assert_eq!(media.size, 2_048);
+        assert!(media.downloadable);
+        assert!(messages[1].media.is_none());
+        assert_eq!(
+            archive
+                .media_descriptor("628111@s.whatsapp.net", "img-1")
+                .unwrap(),
+            Some(sample_source().to_json())
+        );
+
+        // Outgoing media refreshes its descriptor after upload.
+        let mut uploaded = sample_source();
+        uploaded.direct_path = "/v/t62.7118-24/uploaded".to_owned();
+        archive
+            .insert_media("628111@s.whatsapp.net", "img-1", &uploaded.to_json())
+            .unwrap();
+
+        drop(archive);
+        let reopened = Archive::open_with_key(&path, &KEY).unwrap();
+        let messages = reopened
+            .messages_for_chat("628111@s.whatsapp.net", 50)
+            .unwrap();
+        assert_eq!(
+            messages[0].media.as_ref().map(|media| media.downloadable),
+            Some(true)
+        );
+        assert_eq!(
+            reopened
+                .media_descriptor("628111@s.whatsapp.net", "img-1")
+                .unwrap(),
+            Some(uploaded.to_json())
+        );
+        reopened.clear().unwrap();
+        assert!(
+            reopened
+                .media_descriptor("628111@s.whatsapp.net", "img-1")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn version_one_archive_gains_the_media_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.db");
+        {
+            let archive = Archive::open_with_key(&path, &KEY).unwrap();
+            archive.ensure_chat("628111@s.whatsapp.net", false).unwrap();
+            archive
+                .insert_message(&sample_message("m1", false, 10, "lama"), false)
+                .unwrap();
+            // Simulate a Phase 1 archive: no media table, user_version = 1.
+            archive.conn.execute_batch("DROP TABLE media; PRAGMA user_version = 1;").unwrap();
+        }
+        let upgraded = Archive::open_with_key(&path, &KEY).unwrap();
+        let version: i64 = upgraded
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        // Old messages remain readable without media rows.
+        let messages = upgraded
+            .messages_for_chat("628111@s.whatsapp.net", 50)
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].media.is_none());
+        upgraded
+            .insert_media("628111@s.whatsapp.net", "m1", &sample_source().to_json())
+            .unwrap();
+        assert!(
+            upgraded
+                .media_descriptor("628111@s.whatsapp.net", "m1")
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]

@@ -10,10 +10,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
 use whatsapp_rust::bot::{Bot, BotHandle};
+use whatsapp_rust::download::{DownloadLimits, DownloadParams, MediaType};
+use whatsapp_rust::media::{self as wa_media, DocumentOptions, ImageOptions};
 use whatsapp_rust::pair::NATIVE_CAMERA_DEEP_LINK_PREFIX;
 use whatsapp_rust::prelude::{
     Client, Jid, MessageBuilderExt as _, MessageExt as _, MessageId, SendOptions, SendRequest, wa,
@@ -22,13 +25,17 @@ use whatsapp_rust::store::SqliteStore;
 use whatsapp_rust::types::events as wa_events;
 use whatsapp_rust::types::message::MessageSource;
 use whatsapp_rust::types::presence::ReceiptType;
+use whatsapp_rust::upload::{UploadOptions, UploadResponse};
 use whatsapp_rust::wacore::history_sync::{HistorySyncStream, MAX_DECOMPRESSED};
 use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::wacore_binary::jid::JidExt;
 
 use crate::archive::{Archive, ChatRecord, HistoryChatMeta, NewMessage};
 use crate::backend::Waker;
-use crate::model::{ChatSummary, Event, LinkState, Me, MessageStatus, MessageView};
+use crate::media::{self, MediaKind, MediaSource};
+use crate::model::{
+    ChatSummary, Event, LinkState, Me, MediaState, MessageStatus, MessageView,
+};
 use crate::paths::AppPaths;
 use crate::util;
 
@@ -49,6 +56,15 @@ pub(crate) enum Command {
     Resend {
         chat_id: String,
         message_id: String,
+    },
+    DownloadMedia {
+        chat_id: String,
+        message_id: String,
+    },
+    SendMedia {
+        chat_id: String,
+        path: PathBuf,
+        caption: String,
     },
     Logout,
     Reconnect,
@@ -105,6 +121,19 @@ fn relevant(event: &wa_events::Event) -> bool {
     )
 }
 
+/// Plaintext and preview produced by a media download task.
+struct DownloadedMedia {
+    bytes: Vec<u8>,
+    thumbnail: Option<Vec<u8>>,
+}
+
+/// CDN reference and preview of an outgoing media message. The local copy of
+/// the file is written by the upload task before it reports back.
+struct UploadedMedia {
+    source: MediaSource,
+    thumbnail: Option<Vec<u8>>,
+}
+
 /// Notices from tasks the worker spawned itself.
 enum InternalEvent {
     SendFinished {
@@ -114,6 +143,18 @@ enum InternalEvent {
         /// `Err(())` means the send failed; details are not kept to avoid
         /// carrying peer identifiers around in logs or UI state.
         result: std::result::Result<(), ()>,
+    },
+    MediaDownloaded {
+        generation: u64,
+        chat_id: String,
+        message_id: String,
+        result: std::result::Result<DownloadedMedia, ()>,
+    },
+    MediaUploaded {
+        generation: u64,
+        chat_id: String,
+        message_id: String,
+        result: std::result::Result<UploadedMedia, ()>,
     },
 }
 
@@ -143,6 +184,9 @@ struct Worker {
     /// (logout or a bot restart). Callbacks and send tasks from an older
     /// generation are ignored when their events arrive late.
     generation: u64,
+    /// Mirror of `generation` readable by spawned tasks so they can avoid
+    /// writing cache files after the account was unlinked.
+    epoch: Arc<AtomicU64>,
     link: LinkState,
     me: Me,
     active_chat: Option<String>,
@@ -150,6 +194,12 @@ struct Worker {
     contacts: HashMap<String, String>,
     /// LID user part -> phone-number user part.
     lid_to_pn: HashMap<String, String>,
+    /// `(chat_id, message_id)` pairs of downloads currently running.
+    downloading: HashSet<(String, String)>,
+    /// `(chat_id, message_id)` pairs of uploads currently running.
+    uploading: HashSet<(String, String)>,
+    /// Downloads that failed since the last retry.
+    failed_downloads: HashSet<(String, String)>,
 }
 
 /// Entry point of the backend thread: runs the worker future on the runtime.
@@ -203,11 +253,15 @@ pub(crate) async fn run(
         bot: None,
         client: None,
         generation: 0,
+        epoch: Arc::new(AtomicU64::new(0)),
         link: LinkState::Starting,
         me: Me::default(),
         active_chat: None,
         contacts,
         lid_to_pn,
+        downloading: HashSet::new(),
+        uploading: HashSet::new(),
+        failed_downloads: HashSet::new(),
     };
 
     worker.set_link(LinkState::Starting);
@@ -359,7 +413,13 @@ impl Worker {
 
     async fn stop_bot(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        self.epoch.store(self.generation, Ordering::Release);
         self.client = None;
+        // In-flight transfers belong to the old generation and will be dropped
+        // when their completion notices arrive.
+        self.downloading.clear();
+        self.uploading.clear();
+        self.failed_downloads.clear();
         if let Some(handle) = self.bot.take() {
             if tokio::time::timeout(BOT_STOP_TIMEOUT, handle.shutdown())
                 .await
@@ -385,6 +445,15 @@ impl Worker {
                 chat_id,
                 message_id,
             } => self.resend(chat_id, message_id).await,
+            Command::DownloadMedia {
+                chat_id,
+                message_id,
+            } => self.download_media(chat_id, message_id).await,
+            Command::SendMedia {
+                chat_id,
+                path,
+                caption,
+            } => self.send_media(chat_id, path, caption).await,
             Command::Logout => self.logout().await,
             Command::Reconnect => self.reconnect().await,
             Command::Shutdown => {}
@@ -431,6 +500,7 @@ impl Worker {
             kind: "text".to_owned(),
             body: text.to_owned(),
             status: MessageStatus::Pending,
+            media: None,
         };
         let is_group = jid.is_group();
         let stored = self.archive.in_transaction(|tx| {
@@ -521,6 +591,317 @@ impl Worker {
         });
     }
 
+    async fn download_media(&mut self, chat_id: String, message_id: String) {
+        let key = (chat_id.clone(), message_id.clone());
+        if self.downloading.contains(&key) {
+            return;
+        }
+        if !self.link.can_send() {
+            self.emit_error("Belum terhubung ke WhatsApp. Tunggu hingga koneksi pulih.");
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.emit_error("Klien WhatsApp belum siap");
+            return;
+        };
+        let descriptor = match self.archive.media_descriptor(&chat_id, &message_id) {
+            Ok(Some(descriptor)) => descriptor,
+            Ok(None) => return,
+            Err(error) => {
+                log::warn!("deskriptor media tidak dapat dibaca: {error}");
+                return;
+            }
+        };
+        let Some(source) = MediaSource::from_json(&descriptor) else {
+            return;
+        };
+        if !source.has_download_source() {
+            self.emit_error("Media ini tidak tersedia untuk diunduh");
+            return;
+        }
+        if !source.downloadable() {
+            self.emit_error("Ukuran media melebihi batas 64 MB");
+            return;
+        }
+        let path = media::download_path(&self.paths.media_dir(), &chat_id, &message_id, &source);
+        if path.is_file() {
+            self.failed_downloads.remove(&key);
+            if self.active_chat.as_deref() == Some(chat_id.as_str()) {
+                self.emit_conversation(&chat_id);
+            }
+            return;
+        }
+        self.downloading.insert(key.clone());
+        self.failed_downloads.remove(&key);
+        if self.active_chat.as_deref() == Some(chat_id.as_str()) {
+            self.emit_conversation(&chat_id);
+        }
+
+        let generation = self.generation;
+        let internal = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let make_thumbnail = matches!(source.kind, MediaKind::Image | MediaKind::Sticker);
+            let result = match DownloadParams::encrypted(
+                source.direct_path.clone(),
+                &source.media_key,
+                &source.file_sha256,
+                &source.file_enc_sha256,
+                source.file_length,
+                download_media_type(source.kind),
+            ) {
+                Ok(params) => {
+                    let limits = DownloadLimits::new(
+                        media::MAX_DOWNLOAD_WIRE_BYTES,
+                        media::MAX_DOWNLOAD_BYTES,
+                    );
+                    match client.download(&params, limits).await {
+                        Ok(bytes) => {
+                            let thumbnail = if make_thumbnail {
+                                let copy = bytes.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    media::image_thumbnail_from_bytes(&copy).map(|thumb| thumb.jpeg)
+                                })
+                                .await
+                                .ok()
+                                .flatten()
+                            } else {
+                                None
+                            };
+                            Ok(DownloadedMedia { bytes, thumbnail })
+                        }
+                        Err(error) => {
+                            log::debug!("unduhan media gagal: {error}");
+                            Err(())
+                        }
+                    }
+                }
+                Err(_) => Err(()),
+            };
+            let _ = internal.send(InternalEvent::MediaDownloaded {
+                generation,
+                chat_id,
+                message_id,
+                result,
+            });
+        });
+    }
+
+    fn store_downloaded_media(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        downloaded: DownloadedMedia,
+    ) -> std::result::Result<(), ()> {
+        let descriptor = match self.archive.media_descriptor(chat_id, message_id) {
+            Ok(Some(descriptor)) => descriptor,
+            Ok(None) => return Err(()),
+            Err(error) => {
+                log::warn!("deskriptor media tidak dapat dibaca: {error}");
+                return Err(());
+            }
+        };
+        let Some(source) = MediaSource::from_json(&descriptor) else {
+            return Err(());
+        };
+        let media_dir = self.paths.media_dir();
+        let path = media::download_path(&media_dir, chat_id, message_id, &source);
+        if let Err(error) = media::write_atomic(&path, &downloaded.bytes) {
+            log::warn!("berkas media tidak dapat disimpan: {error}");
+            return Err(());
+        }
+        if let Some(thumbnail) = downloaded.thumbnail {
+            let thumb_path = media::thumbnail_path(&media_dir, chat_id, message_id);
+            if let Err(error) = media::write_atomic(&thumb_path, &thumbnail) {
+                log::warn!("pratinjau media tidak dapat disimpan: {error}");
+            }
+        }
+        Ok(())
+    }
+
+    fn store_embedded_thumbnail(&self, chat_id: &str, message_id: &str, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let path = media::thumbnail_path(&self.paths.media_dir(), chat_id, message_id);
+        if path.is_file() {
+            return;
+        }
+        if let Err(error) = media::write_atomic(&path, bytes) {
+            log::debug!("pratinjau media tidak dapat disimpan: {error}");
+        }
+    }
+
+    async fn send_media(&mut self, chat_id: String, path: PathBuf, caption: String) {
+        if !self.link.can_send() {
+            self.emit_error("Belum terhubung ke WhatsApp. Tunggu hingga koneksi pulih.");
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.emit_error("Klien WhatsApp belum siap");
+            return;
+        };
+        let Ok(jid) = Jid::from_str(&chat_id) else {
+            self.emit_error("Tujuan chat tidak valid");
+            return;
+        };
+        let prepared = match media::prepare_upload(&path) {
+            Ok(prepared) => prepared,
+            Err(message) => {
+                self.emit_error(message);
+                return;
+            }
+        };
+        let caption = caption.trim().to_owned();
+        let message_id = client.generate_message_id();
+        let id = message_id.as_str().to_owned();
+        // Provisional descriptor until the upload returns CDN references.
+        let provisional = MediaSource {
+            kind: prepared.kind,
+            direct_path: String::new(),
+            media_key: Vec::new(),
+            file_sha256: Vec::new(),
+            file_enc_sha256: Vec::new(),
+            file_length: prepared.size,
+            mimetype: prepared.mimetype.clone(),
+            file_name: prepared.file_name.clone(),
+            caption: caption.clone(),
+            width: 0,
+            height: 0,
+            duration_secs: 0,
+        };
+        let message = NewMessage {
+            id: id.clone(),
+            chat_id: chat_id.clone(),
+            sender: String::new(),
+            sender_name: String::new(),
+            from_me: true,
+            timestamp: util::now_secs(),
+            kind: prepared.kind.message_kind().to_owned(),
+            body: media_placeholder(prepared.kind, &caption, &prepared.file_name),
+            status: MessageStatus::Pending,
+            media: Some(provisional.to_json()),
+        };
+        let is_group = jid.is_group();
+        let stored = self.archive.in_transaction(|tx| {
+            tx.ensure_chat(&chat_id, is_group)?;
+            tx.insert_message(&message, false)?;
+            Ok(())
+        });
+        if let Err(error) = stored {
+            log::warn!("pesan media keluar tidak dapat disimpan: {error}");
+            self.emit_error("Pesan tidak dapat disimpan ke arsip");
+            return;
+        }
+        self.uploading.insert((chat_id.clone(), id.clone()));
+        if self.active_chat.as_deref() == Some(chat_id.as_str()) {
+            self.emit_conversation(&chat_id);
+        }
+        self.emit_chats();
+
+        let generation = self.generation;
+        let internal = self.internal_tx.clone();
+        let epoch = Arc::clone(&self.epoch);
+        let kind = prepared.kind;
+        let mimetype = prepared.mimetype;
+        let file_name = prepared.file_name;
+        let media_dir = self.paths.media_dir();
+        let cache_path = media::download_path_for(
+            &media_dir,
+            &chat_id,
+            &id,
+            &mimetype,
+            kind,
+            &file_name,
+        );
+        tokio::spawn(async move {
+            let read = tokio::task::spawn_blocking(move || {
+                // Do not recreate cache files after a logout cleared them.
+                if epoch.load(Ordering::Acquire) != generation {
+                    return Err(());
+                }
+                let bytes = std::fs::read(&path).map_err(|_| ())?;
+                let thumbnail = if kind == MediaKind::Image {
+                    media::image_thumbnail_from_bytes(&bytes)
+                } else {
+                    None
+                };
+                // Keep a local copy right away so the sent photo/document
+                // stays viewable without downloading our own upload.
+                if let Err(error) = media::write_atomic(&cache_path, &bytes) {
+                    log::warn!("salinan media keluar tidak dapat disimpan: {error}");
+                }
+                Ok::<_, ()>((bytes, thumbnail))
+            })
+            .await;
+            let Ok(Ok((bytes, thumbnail))) = read else {
+                let _ = internal.send(InternalEvent::MediaUploaded {
+                    generation,
+                    chat_id,
+                    message_id: id,
+                    result: Err(()),
+                });
+                return;
+            };
+            let jpeg_thumbnail = thumbnail.as_ref().map(|thumb| thumb.jpeg.clone());
+            let upload = match client
+                .upload(bytes, upload_media_type(kind), UploadOptions::new())
+                .await
+            {
+                Ok(upload) => upload,
+                Err(error) => {
+                    log::debug!("unggahan media gagal: {error}");
+                    let _ = internal.send(InternalEvent::MediaUploaded {
+                        generation,
+                        chat_id,
+                        message_id: id,
+                        result: Err(()),
+                    });
+                    return;
+                }
+            };
+            let source = MediaSource {
+                kind,
+                direct_path: upload.direct_path.clone(),
+                media_key: upload.media_key.to_vec(),
+                file_sha256: upload.file_sha256.to_vec(),
+                file_enc_sha256: upload.file_enc_sha256.to_vec(),
+                file_length: upload.file_length,
+                mimetype: mimetype.clone(),
+                file_name: file_name.clone(),
+                caption: caption.clone(),
+                width: thumbnail.as_ref().map(|thumb| thumb.width).unwrap_or(0),
+                height: thumbnail.as_ref().map(|thumb| thumb.height).unwrap_or(0),
+                duration_secs: 0,
+            };
+            let message =
+                build_outgoing_media_message(&source, upload, jpeg_thumbnail.as_deref());
+            let _ = internal.send(InternalEvent::MediaUploaded {
+                generation,
+                chat_id: chat_id.clone(),
+                message_id: id.clone(),
+                result: Ok(UploadedMedia {
+                    source,
+                    thumbnail: jpeg_thumbnail,
+                }),
+            });
+            let request = SendRequest::new(&jid, message)
+                .with_options(SendOptions::default().with_message_id(message_id));
+            let result = match client.send(request).await {
+                Ok(_) => Ok(()),
+                Err(_) => {
+                    log::warn!("pesan media gagal dikirim");
+                    Err(())
+                }
+            };
+            let _ = internal.send(InternalEvent::SendFinished {
+                generation,
+                chat_id,
+                message_id: id,
+                result,
+            });
+        });
+    }
+
     fn handle_internal(&mut self, event: InternalEvent) {
         match event {
             InternalEvent::SendFinished {
@@ -558,6 +939,86 @@ impl Worker {
                     }
                     Ok(false) => {}
                     Err(error) => log::warn!("status pesan tidak dapat diperbarui: {error}"),
+                }
+            }
+            InternalEvent::MediaDownloaded {
+                generation,
+                chat_id,
+                message_id,
+                result,
+            } => {
+                if generation != self.generation {
+                    return;
+                }
+                let key = (chat_id.clone(), message_id.clone());
+                self.downloading.remove(&key);
+                let stored = match result {
+                    Ok(downloaded) => {
+                        self.store_downloaded_media(&chat_id, &message_id, downloaded)
+                    }
+                    Err(()) => Err(()),
+                };
+                match stored {
+                    Ok(()) => {
+                        self.failed_downloads.remove(&key);
+                    }
+                    Err(()) => {
+                        self.failed_downloads.insert(key);
+                        self.emit_error(
+                            "Media gagal diunduh. Periksa koneksi lalu coba lagi.",
+                        );
+                    }
+                }
+                if self.active_chat.as_deref() == Some(chat_id.as_str()) {
+                    self.emit_conversation(&chat_id);
+                }
+            }
+            InternalEvent::MediaUploaded {
+                generation,
+                chat_id,
+                message_id,
+                result,
+            } => {
+                if generation != self.generation {
+                    return;
+                }
+                let key = (chat_id.clone(), message_id.clone());
+                self.uploading.remove(&key);
+                match result {
+                    Ok(uploaded) => {
+                        if let Err(error) = self.archive.insert_media(
+                            &chat_id,
+                            &message_id,
+                            &uploaded.source.to_json(),
+                        ) {
+                            log::warn!("media keluar tidak dapat disimpan: {error}");
+                            self.emit_error("Media tidak dapat disimpan ke arsip");
+                        }
+                        let media_dir = self.paths.media_dir();
+                        if let Some(thumbnail) = uploaded.thumbnail {
+                            let thumb_path =
+                                media::thumbnail_path(&media_dir, &chat_id, &message_id);
+                            if let Err(error) = media::write_atomic(&thumb_path, &thumbnail) {
+                                log::warn!("pratinjau media keluar tidak dapat disimpan: {error}");
+                            }
+                        }
+                    }
+                    Err(()) => {
+                        if let Err(error) = self.archive.fail_message(&chat_id, &message_id) {
+                            log::warn!("status media gagal tidak dapat disimpan: {error}");
+                        }
+                        self.emitter.emit(Event::MessageStatus {
+                            chat_id: chat_id.clone(),
+                            message_id: message_id.clone(),
+                            status: MessageStatus::Failed,
+                        });
+                        self.emit_error(
+                            "Media gagal dikirim. Periksa koneksi lalu coba lagi.",
+                        );
+                    }
+                }
+                if self.active_chat.as_deref() == Some(chat_id.as_str()) {
+                    self.emit_conversation(&chat_id);
                 }
             }
         }
@@ -606,6 +1067,7 @@ impl Worker {
         self.emitter.emit(Event::ChatClosed);
         self.emitter.emit(Event::Chats(Vec::new()));
         remove_device_files(&self.paths);
+        remove_media_files(&self.paths);
         self.set_link(LinkState::Unlinked);
         // A fresh store, so the QR screen can offer a new link right away.
         self.start_bot().await;
@@ -848,9 +1310,15 @@ impl Worker {
             self.learn_source(source);
             self.resolve_lid_chat(&source.chat).await;
 
-            let Some((kind, body)) = classify_message(inbound.message.as_ref()) else {
+            let Some(classified) = classify_message(inbound.message.as_ref()) else {
                 continue;
             };
+            let ClassifiedMessage {
+                kind,
+                body,
+                media,
+                thumbnail,
+            } = classified;
             let chat_id = self.canonical(&source.chat);
             if chat_id.is_empty() {
                 continue;
@@ -882,12 +1350,16 @@ impl Worker {
                 sender_name,
                 from_me,
                 timestamp: info.timestamp.as_secs(),
-                kind,
+                kind: kind.to_owned(),
                 body,
                 status: MessageStatus::Sent,
+                media: media.as_ref().map(|source| source.to_json()),
             };
             let bump_unread = !from_me && self.active_chat.as_deref() != Some(chat_id.as_str());
             if self.store_live_message(&chat_id, is_group, &message, bump_unread) {
+                if let Some(thumb) = &thumbnail {
+                    self.store_embedded_thumbnail(&chat_id, &message.id, thumb);
+                }
                 touched.insert(chat_id);
             }
         }
@@ -960,6 +1432,7 @@ impl Worker {
             kind: "unsupported".to_owned(),
             body: body.to_owned(),
             status: MessageStatus::Sent,
+            media: None,
         };
         let bump_unread = !from_me && self.active_chat.as_deref() != Some(chat_id.as_str());
         if self.store_live_message(&chat_id, is_group, &message, bump_unread) {
@@ -1111,6 +1584,7 @@ impl Worker {
         let mut chats_to_store: Vec<(HistoryChatMeta, u32, Vec<NewMessage>)> =
             Vec::with_capacity(chunk.chats.len());
         let mut sender_names: Vec<(String, String)> = Vec::new();
+        let mut history_thumbnails: Vec<(String, String, Vec<u8>)> = Vec::new();
         for chat in &chunk.chats {
             let chat_id = self.canonical_str(&chat.raw_id);
             let is_group = util::is_group_id(&chat_id);
@@ -1125,6 +1599,7 @@ impl Worker {
                 pinned: chat.pinned,
             };
             let mut messages = Vec::with_capacity(chat.messages.len());
+            let mut thumbnails: Vec<(String, Vec<u8>)> = Vec::new();
             for raw in &chat.messages {
                 let sender = if is_group && !raw.from_me {
                     raw.raw_sender
@@ -1148,6 +1623,9 @@ impl Worker {
                 {
                     sender_names.push((sender.clone(), name.clone()));
                 }
+                if let Some(thumbnail) = &raw.thumbnail {
+                    thumbnails.push((raw.id.clone(), thumbnail.clone()));
+                }
                 messages.push(NewMessage {
                     id: raw.id.clone(),
                     chat_id: chat_id.clone(),
@@ -1158,9 +1636,17 @@ impl Worker {
                     kind: raw.kind.clone(),
                     body: raw.body.clone(),
                     status: raw.status,
+                    media: raw.media.clone(),
                 });
             }
             chats_to_store.push((meta, chat.unread, messages));
+            // Preview files are written after the archive transaction so the
+            // blocking parser never touches the disks of a failed chunk.
+            history_thumbnails.extend(
+                thumbnails
+                    .into_iter()
+                    .map(|(message_id, bytes)| (chat_id.clone(), message_id, bytes)),
+            );
         }
 
         // 4. Update the in-memory name table before emitting snapshots.
@@ -1190,6 +1676,9 @@ impl Worker {
         });
         match stored {
             Ok(touched) => {
+                for (chat_id, message_id, bytes) in &history_thumbnails {
+                    self.store_embedded_thumbnail(chat_id, message_id, bytes);
+                }
                 self.emit_chats();
                 if let Some(active) = self.active_chat.clone()
                     && touched.iter().any(|id| id == &active)
@@ -1275,6 +1764,7 @@ impl Worker {
                         .cloned()
                         .unwrap_or_else(|| util::fallback_title(&message.sender, false));
                 }
+                self.attach_media_state(&mut message);
                 message
             })
             .collect();
@@ -1282,6 +1772,42 @@ impl Worker {
             chat_id: chat_id.to_owned(),
             messages,
         });
+    }
+
+    /// Resolves cache paths and transfer state for one media message right
+    /// before it is sent to the UI.
+    fn attach_media_state(&self, message: &mut MessageView) {
+        let Some(media) = message.media.as_mut() else {
+            return;
+        };
+        let media_dir = self.paths.media_dir();
+        let thumbnail = media::thumbnail_path(&media_dir, &message.chat_id, &message.id);
+        if thumbnail.is_file() {
+            media.thumbnail = Some(thumbnail);
+        }
+        let key = (message.chat_id.clone(), message.id.clone());
+        let path = media::download_path_for(
+            &media_dir,
+            &message.chat_id,
+            &message.id,
+            &media.mimetype,
+            media.kind,
+            &media.file_name,
+        );
+        if self.uploading.contains(&key) {
+            media.state = MediaState::Uploading;
+        } else if self.downloading.contains(&key) {
+            media.state = MediaState::Downloading;
+        } else if path.is_file() {
+            media.state = MediaState::Downloaded;
+            media.local_path = Some(path);
+        } else if self.failed_downloads.contains(&key) {
+            media.state = MediaState::Failed;
+        } else if media.downloadable {
+            media.state = MediaState::Remote;
+        } else {
+            media.state = MediaState::Unavailable;
+        }
     }
 }
 
@@ -1345,16 +1871,151 @@ fn remove_device_files(paths: &AppPaths) {
     }
 }
 
+/// Removes cached thumbnails and downloaded files after the account is unlinked.
+fn remove_media_files(paths: &AppPaths) {
+    match std::fs::remove_dir_all(paths.media_dir()) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => log::warn!("folder media lokal tidak dapat dihapus: {error}"),
+    }
+}
+
+/// Maps a message's media kind to the CDN media type used for downloads.
+fn download_media_type(kind: MediaKind) -> MediaType {
+    match kind {
+        MediaKind::Image => MediaType::Image,
+        MediaKind::Video => MediaType::Video,
+        MediaKind::Audio => MediaType::Audio,
+        MediaKind::Voice => MediaType::Ptt,
+        MediaKind::Document => MediaType::Document,
+        MediaKind::Sticker => MediaType::Sticker,
+    }
+}
+
+/// Maps an outgoing upload kind to the CDN media type.
+fn upload_media_type(kind: MediaKind) -> MediaType {
+    match kind {
+        MediaKind::Image => MediaType::Image,
+        _ => MediaType::Document,
+    }
+}
+
+/// Chat-list/bubble placeholder stored in `messages.body` for media messages.
+fn media_placeholder(kind: MediaKind, caption: &str, file_name: &str) -> String {
+    let caption = caption.trim();
+    match kind {
+        MediaKind::Image => with_caption("[Foto]", Some(caption)),
+        MediaKind::Video => with_caption("[Video]", Some(caption)),
+        MediaKind::Audio => "[Audio]".to_owned(),
+        MediaKind::Voice => "[Pesan suara]".to_owned(),
+        MediaKind::Document => {
+            if !caption.is_empty() {
+                format!("[Dokumen] {caption}")
+            } else if !file_name.is_empty() {
+                format!("[Dokumen] {file_name}")
+            } else {
+                "[Dokumen]".to_owned()
+            }
+        }
+        MediaKind::Sticker => "[Stiker]".to_owned(),
+    }
+}
+
+/// Builds the protobuf message for an uploaded photo or document.
+fn build_outgoing_media_message(
+    source: &MediaSource,
+    upload: UploadResponse,
+    jpeg_thumbnail: Option<&[u8]>,
+) -> wa::Message {
+    match source.kind {
+        MediaKind::Image => {
+            let mut options = ImageOptions::default().with_mimetype(source.mimetype.as_str());
+            if !source.caption.is_empty() {
+                options = options.with_caption(source.caption.as_str());
+            }
+            if let Some(thumbnail) = jpeg_thumbnail {
+                options = options.with_jpeg_thumbnail(thumbnail.to_vec());
+            }
+            let mut message = wa_media::image_message(upload, options);
+            if source.width > 0
+                && source.height > 0
+                && let Some(image) = message.image_message.as_option_mut()
+            {
+                image.width = Some(source.width);
+                image.height = Some(source.height);
+            }
+            message
+        }
+        _ => {
+            let mut options = DocumentOptions::default()
+                .with_mimetype(source.mimetype.as_str())
+                .with_file_name(source.file_name.as_str());
+            if !source.caption.is_empty() {
+                options = options.with_caption(source.caption.as_str());
+            }
+            if let Some(thumbnail) = jpeg_thumbnail {
+                options = options.with_jpeg_thumbnail(thumbnail.to_vec());
+            }
+            wa_media::document_message(upload, options)
+        }
+    }
+}
+
 // ---- message content --------------------------------------------------------
 
-/// Turns a protocol message into `(kind, display body)` for the archive.
+/// Result of turning a protocol message into archive-ready display data.
+#[derive(Debug, PartialEq, Eq)]
+struct ClassifiedMessage {
+    kind: &'static str,
+    body: String,
+    /// Downloadable descriptor for supported media messages.
+    media: Option<MediaSource>,
+    /// Small preview embedded by the sender (JPEG for photos/videos/documents,
+    /// WebP/PNG for stickers), ready to be written to the preview cache.
+    thumbnail: Option<Vec<u8>>,
+}
+
+fn plain_message(kind: &'static str, body: &str) -> ClassifiedMessage {
+    ClassifiedMessage {
+        kind,
+        body: body.to_owned(),
+        media: None,
+        thumbnail: None,
+    }
+}
+
+fn classified_media(source: MediaSource, thumbnail: Option<Vec<u8>>) -> ClassifiedMessage {
+    let body = media_placeholder(source.kind, &source.caption, &source.file_name);
+    ClassifiedMessage {
+        kind: source.kind.message_kind(),
+        body,
+        media: Some(source),
+        thumbnail,
+    }
+}
+
+fn text_field(value: &Option<String>) -> String {
+    value.as_deref().map(str::trim).unwrap_or("").to_owned()
+}
+
+fn bytes_field(value: &Option<Vec<u8>>) -> Vec<u8> {
+    value.clone().unwrap_or_default()
+}
+
+fn preview_field(value: &Option<Vec<u8>>) -> Option<Vec<u8>> {
+    value.as_ref().filter(|bytes| !bytes.is_empty()).cloned()
+}
+
+/// Turns a protocol message into the kind, display body and optional media
+/// descriptor stored in the archive.
 ///
-/// Phase 1 shows text in full and every other supported kind as a short
-/// placeholder, keeping a caption when one is present. Messages that only
-/// update another message (protocol, edits, reactions, pins, poll votes) or
-/// whose body is encrypted with a secret this phase does not track return
-/// `None` and are not stored.
-fn classify_message(message: &wa::Message) -> Option<(String, String)> {
+/// Text is kept in full; supported media becomes a short placeholder plus a
+/// caption and a [`MediaSource`]. View-once media keeps only a placeholder so
+/// it can never be downloaded or previewed here. Messages that only update
+/// another message (protocol, edits, reactions, pins, poll votes) or whose
+/// body is encrypted with a secret this client does not track return `None`
+/// and are not stored.
+fn classify_message(message: &wa::Message) -> Option<ClassifiedMessage> {
     let base = message.get_base_message();
     let hidden = [message, base].iter().any(|part| {
         part.protocol_message.is_set()
@@ -1368,43 +2029,135 @@ fn classify_message(message: &wa::Message) -> Option<(String, String)> {
     if hidden {
         return None;
     }
+    let view_once = message.is_view_once();
     if let Some(text) = base.text_content()
         && !text.is_empty()
     {
-        return Some(("text".to_owned(), text.to_owned()));
+        if view_once {
+            return Some(plain_message("text", "[Pesan sekali lihat]"));
+        }
+        return Some(plain_message("text", text));
     }
     if let Some(image) = base.image_message.as_option() {
-        return Some((
-            "image".to_owned(),
-            with_caption("[Foto]", image.caption.as_deref()),
-        ));
+        if view_once {
+            return Some(plain_message("image", "[Foto sekali lihat]"));
+        }
+        let source = MediaSource {
+            kind: MediaKind::Image,
+            direct_path: text_field(&image.direct_path),
+            media_key: bytes_field(&image.media_key),
+            file_sha256: bytes_field(&image.file_sha256),
+            file_enc_sha256: bytes_field(&image.file_enc_sha256),
+            file_length: image.file_length.unwrap_or(0),
+            mimetype: text_field(&image.mimetype),
+            file_name: String::new(),
+            caption: text_field(&image.caption),
+            width: image.width.unwrap_or(0),
+            height: image.height.unwrap_or(0),
+            duration_secs: 0,
+        };
+        return Some(classified_media(source, preview_field(&image.jpeg_thumbnail)));
     }
     if let Some(video) = base
         .video_message
         .as_option()
         .or_else(|| base.ptv_message.as_option())
     {
-        return Some((
-            "video".to_owned(),
-            with_caption("[Video]", video.caption.as_deref()),
-        ));
+        if view_once {
+            return Some(plain_message("video", "[Video sekali lihat]"));
+        }
+        let source = MediaSource {
+            kind: MediaKind::Video,
+            direct_path: text_field(&video.direct_path),
+            media_key: bytes_field(&video.media_key),
+            file_sha256: bytes_field(&video.file_sha256),
+            file_enc_sha256: bytes_field(&video.file_enc_sha256),
+            file_length: video.file_length.unwrap_or(0),
+            mimetype: text_field(&video.mimetype),
+            file_name: String::new(),
+            caption: text_field(&video.caption),
+            width: video.width.unwrap_or(0),
+            height: video.height.unwrap_or(0),
+            duration_secs: video.seconds.unwrap_or(0),
+        };
+        return Some(classified_media(source, preview_field(&video.jpeg_thumbnail)));
     }
     if let Some(audio) = base.audio_message.as_option() {
-        let label = if audio.ptt.unwrap_or(false) {
-            "[Pesan suara]"
-        } else {
-            "[Audio]"
+        let voice = audio.ptt.unwrap_or(false);
+        if view_once {
+            return Some(plain_message(
+                "audio",
+                if voice {
+                    "[Pesan suara sekali lihat]"
+                } else {
+                    "[Audio sekali lihat]"
+                },
+            ));
+        }
+        let source = MediaSource {
+            kind: if voice {
+                MediaKind::Voice
+            } else {
+                MediaKind::Audio
+            },
+            direct_path: text_field(&audio.direct_path),
+            media_key: bytes_field(&audio.media_key),
+            file_sha256: bytes_field(&audio.file_sha256),
+            file_enc_sha256: bytes_field(&audio.file_enc_sha256),
+            file_length: audio.file_length.unwrap_or(0),
+            mimetype: text_field(&audio.mimetype),
+            file_name: String::new(),
+            caption: String::new(),
+            width: 0,
+            height: 0,
+            duration_secs: audio.seconds.unwrap_or(0),
         };
-        return Some(("audio".to_owned(), label.to_owned()));
+        return Some(classified_media(source, None));
     }
     if let Some(document) = base.document_message.as_option() {
-        return Some((
-            "document".to_owned(),
-            with_caption("[Dokumen]", document.caption.as_deref()),
+        let file_name = non_empty(document.file_name.as_deref().unwrap_or(""))
+            .or_else(|| non_empty(document.title.as_deref().unwrap_or("")))
+            .unwrap_or_default();
+        let source = MediaSource {
+            kind: MediaKind::Document,
+            direct_path: text_field(&document.direct_path),
+            media_key: bytes_field(&document.media_key),
+            file_sha256: bytes_field(&document.file_sha256),
+            file_enc_sha256: bytes_field(&document.file_enc_sha256),
+            file_length: document.file_length.unwrap_or(0),
+            mimetype: text_field(&document.mimetype),
+            file_name,
+            caption: text_field(&document.caption),
+            width: 0,
+            height: 0,
+            duration_secs: 0,
+        };
+        return Some(classified_media(
+            source,
+            preview_field(&document.jpeg_thumbnail),
         ));
     }
-    if base.sticker_message.is_set() {
-        return Some(("sticker".to_owned(), "[Stiker]".to_owned()));
+    if let Some(sticker) = base.sticker_message.as_option() {
+        let mut source = MediaSource {
+            kind: MediaKind::Sticker,
+            direct_path: text_field(&sticker.direct_path),
+            media_key: bytes_field(&sticker.media_key),
+            file_sha256: bytes_field(&sticker.file_sha256),
+            file_enc_sha256: bytes_field(&sticker.file_enc_sha256),
+            file_length: sticker.file_length.unwrap_or(0),
+            mimetype: text_field(&sticker.mimetype),
+            file_name: String::new(),
+            caption: String::new(),
+            width: sticker.width.unwrap_or(0),
+            height: sticker.height.unwrap_or(0),
+            duration_secs: 0,
+        };
+        if source.mimetype.is_empty() {
+            source.mimetype = "image/webp".to_owned();
+        }
+        // Sticker bytes arrive as WebP/PNG previews in most clients; the UI
+        // sniffs the format, so store them as-is.
+        return Some(classified_media(source, preview_field(&sticker.png_thumbnail)));
     }
     if let Some(location) = base.location_message.as_option() {
         let label = if location.is_live == Some(true) {
@@ -1412,19 +2165,19 @@ fn classify_message(message: &wa::Message) -> Option<(String, String)> {
         } else {
             "[Lokasi]"
         };
-        return Some(("location".to_owned(), label.to_owned()));
+        return Some(plain_message("location", label));
     }
     if let Some(contact) = base.contact_message.as_option() {
         let body = match contact.display_name.as_deref().and_then(non_empty) {
             Some(name) => format!("[Kontak] {name}"),
             None => "[Kontak]".to_owned(),
         };
-        return Some(("contact".to_owned(), body));
+        return Some(plain_message("contact", &body));
     }
     if base.poll_creation_message.is_set() {
-        return Some(("poll".to_owned(), "[Jajak pendapat]".to_owned()));
+        return Some(plain_message("poll", "[Jajak pendapat]"));
     }
-    Some(("unsupported".to_owned(), "[Pesan tidak didukung]".to_owned()))
+    Some(plain_message("unsupported", "[Pesan tidak didukung]"))
 }
 
 fn with_caption(label: &str, caption: Option<&str>) -> String {
@@ -1478,6 +2231,10 @@ struct HistoryMessage {
     kind: String,
     body: String,
     status: MessageStatus,
+    /// Serialized media descriptor carried by the history blob.
+    media: Option<String>,
+    /// Small JPEG/PNG preview embedded in the history message.
+    thumbnail: Option<Vec<u8>>,
 }
 
 fn parse_history_chunk(compressed: &[u8]) -> std::result::Result<HistoryChunk, String> {
@@ -1542,9 +2299,15 @@ fn parse_history_conversation(conversation: wa::Conversation) -> Option<HistoryC
         let Some(body) = info.message.as_option() else {
             continue;
         };
-        let Some((kind, text)) = classify_message(body) else {
+        let Some(classified) = classify_message(body) else {
             continue;
         };
+        let ClassifiedMessage {
+            kind,
+            body: text,
+            media,
+            thumbnail,
+        } = classified;
         let from_me = key.from_me.unwrap_or(false);
         let timestamp = i64::try_from(info.message_timestamp.unwrap_or(0)).unwrap_or(i64::MAX);
         let raw_sender = if from_me {
@@ -1562,9 +2325,11 @@ fn parse_history_conversation(conversation: wa::Conversation) -> Option<HistoryC
             from_me,
             timestamp,
             push_name: info.push_name.as_deref().and_then(non_empty),
-            kind,
+            kind: kind.to_owned(),
             body: text,
             status: parse_history_status(info.status, from_me),
+            media: media.map(|source| source.to_json()),
+            thumbnail,
         });
     }
     Some(HistoryChat {
@@ -1587,45 +2352,189 @@ fn parse_history_conversation(conversation: wa::Conversation) -> Option<HistoryC
 mod tests {
     use super::*;
 
+    fn fill_download_fields(
+        direct_path: &mut Option<String>,
+        media_key: &mut Option<Vec<u8>>,
+        file_sha256: &mut Option<Vec<u8>>,
+        file_enc_sha256: &mut Option<Vec<u8>>,
+        file_length: &mut Option<u64>,
+        mimetype: &mut Option<String>,
+    ) {
+        *direct_path = Some("/v/t62.7118-24/contoh".to_owned());
+        *media_key = Some(vec![1; 32]);
+        *file_sha256 = Some(vec![2; 32]);
+        *file_enc_sha256 = Some(vec![3; 32]);
+        *file_length = Some(4_096);
+        *mimetype = Some("image/jpeg".to_owned());
+    }
+
+    fn full_image() -> wa::message::ImageMessage {
+        let mut image = wa::message::ImageMessage::default();
+        fill_download_fields(
+            &mut image.direct_path,
+            &mut image.media_key,
+            &mut image.file_sha256,
+            &mut image.file_enc_sha256,
+            &mut image.file_length,
+            &mut image.mimetype,
+        );
+        image.width = Some(1280);
+        image.height = Some(960);
+        image.caption = Some("pantai".to_owned());
+        image.jpeg_thumbnail = Some(vec![0xff, 0xd8, 0xff]);
+        image
+    }
+
     #[test]
     fn text_message_is_classified_as_text() {
         let message = wa::Message::text("halo dunia");
         assert_eq!(
             classify_message(&message),
-            Some(("text".to_owned(), "halo dunia".to_owned()))
+            Some(plain_message("text", "halo dunia"))
         );
     }
 
     #[test]
-    fn media_messages_become_placeholders_with_captions() {
-        let mut image = wa::message::ImageMessage::default();
-        image.caption = Some("pantai".to_owned());
+    fn photo_message_keeps_placeholder_caption_and_descriptor() {
+        let mut message = wa::Message::default();
+        message.image_message = full_image().into();
+        let classified = classify_message(&message).expect("classified");
+        assert_eq!(classified.kind, "image");
+        assert_eq!(classified.body, "[Foto] pantai");
+        assert_eq!(classified.thumbnail, Some(vec![0xff, 0xd8, 0xff]));
+        let media = classified.media.expect("media descriptor");
+        assert_eq!(media.kind, MediaKind::Image);
+        assert_eq!(media.direct_path, "/v/t62.7118-24/contoh");
+        assert_eq!(media.media_key.len(), 32);
+        assert_eq!(media.file_length, 4_096);
+        assert_eq!(media.caption, "pantai");
+        assert_eq!((media.width, media.height), (1280, 960));
+        assert!(media.downloadable());
+    }
+
+    #[test]
+    fn view_once_media_is_not_described() {
+        let mut image = full_image();
+        image.view_once = Some(true);
         let mut message = wa::Message::default();
         message.image_message = image.into();
         assert_eq!(
             classify_message(&message),
-            Some(("image".to_owned(), "[Foto] pantai".to_owned()))
+            Some(plain_message("image", "[Foto sekali lihat]"))
         );
 
         let mut video = wa::message::VideoMessage::default();
-        video.caption = None;
+        video.view_once = Some(true);
+        video.caption = Some("rahasia".to_owned());
         let mut message = wa::Message::default();
         message.video_message = video.into();
         assert_eq!(
             classify_message(&message),
-            Some(("video".to_owned(), "[Video]".to_owned()))
+            Some(plain_message("video", "[Video sekali lihat]"))
         );
+    }
+
+    #[test]
+    fn video_messages_become_placeholders_with_duration() {
+        let mut video = wa::message::VideoMessage::default();
+        fill_download_fields(
+            &mut video.direct_path,
+            &mut video.media_key,
+            &mut video.file_sha256,
+            &mut video.file_enc_sha256,
+            &mut video.file_length,
+            &mut video.mimetype,
+        );
+        video.mimetype = Some("video/mp4".to_owned());
+        video.seconds = Some(12);
+        let mut message = wa::Message::default();
+        message.video_message = video.into();
+        let classified = classify_message(&message).expect("classified");
+        assert_eq!(classified.kind, "video");
+        assert_eq!(classified.body, "[Video]");
+        let media = classified.media.expect("media descriptor");
+        assert_eq!(media.kind, MediaKind::Video);
+        assert_eq!(media.duration_secs, 12);
+        assert!(media.downloadable());
     }
 
     #[test]
     fn audio_voice_note_is_labelled() {
         let mut audio = wa::message::AudioMessage::default();
+        fill_download_fields(
+            &mut audio.direct_path,
+            &mut audio.media_key,
+            &mut audio.file_sha256,
+            &mut audio.file_enc_sha256,
+            &mut audio.file_length,
+            &mut audio.mimetype,
+        );
+        audio.mimetype = Some("audio/ogg; codecs=opus".to_owned());
         audio.ptt = Some(true);
+        audio.seconds = Some(7);
+        let mut message = wa::Message::default();
+        message.audio_message = audio.clone().into();
+        let classified = classify_message(&message).expect("classified");
+        assert_eq!(classified.kind, "audio");
+        assert_eq!(classified.body, "[Pesan suara]");
+        let media = classified.media.expect("media descriptor");
+        assert_eq!(media.kind, MediaKind::Voice);
+        assert_eq!(media.duration_secs, 7);
+        assert_eq!(media.cache_extension(), "ogg");
+
+        audio.ptt = None;
         let mut message = wa::Message::default();
         message.audio_message = audio.into();
+        let classified = classify_message(&message).expect("classified");
+        assert_eq!(classified.body, "[Audio]");
         assert_eq!(
-            classify_message(&message),
-            Some(("audio".to_owned(), "[Pesan suara]".to_owned()))
+            classified.media.expect("media descriptor").kind,
+            MediaKind::Audio
+        );
+    }
+
+    #[test]
+    fn document_and_sticker_descriptors_are_kept() {
+        let mut document = wa::message::DocumentMessage::default();
+        fill_download_fields(
+            &mut document.direct_path,
+            &mut document.media_key,
+            &mut document.file_sha256,
+            &mut document.file_enc_sha256,
+            &mut document.file_length,
+            &mut document.mimetype,
+        );
+        document.mimetype = Some("application/pdf".to_owned());
+        document.file_name = Some("laporan.pdf".to_owned());
+        let mut message = wa::Message::default();
+        message.document_message = document.into();
+        let classified = classify_message(&message).expect("classified");
+        assert_eq!(classified.kind, "document");
+        assert_eq!(classified.body, "[Dokumen] laporan.pdf");
+        let media = classified.media.expect("media descriptor");
+        assert_eq!(media.kind, MediaKind::Document);
+        assert_eq!(media.file_name, "laporan.pdf");
+
+        let mut sticker = wa::message::StickerMessage::default();
+        fill_download_fields(
+            &mut sticker.direct_path,
+            &mut sticker.media_key,
+            &mut sticker.file_sha256,
+            &mut sticker.file_enc_sha256,
+            &mut sticker.file_length,
+            &mut sticker.mimetype,
+        );
+        sticker.mimetype = Some("image/webp".to_owned());
+        sticker.png_thumbnail = Some(vec![0x52, 0x49, 0x46, 0x46]);
+        let mut message = wa::Message::default();
+        message.sticker_message = sticker.into();
+        let classified = classify_message(&message).expect("classified");
+        assert_eq!(classified.kind, "sticker");
+        assert_eq!(classified.body, "[Stiker]");
+        assert_eq!(classified.thumbnail, Some(vec![0x52, 0x49, 0x46, 0x46]));
+        assert_eq!(
+            classified.media.expect("media descriptor").kind,
+            MediaKind::Sticker
         );
     }
 
@@ -1650,7 +2559,7 @@ mod tests {
         message.live_location_message = wa::message::LiveLocationMessage::default().into();
         assert_eq!(
             classify_message(&message),
-            Some(("unsupported".to_owned(), "[Pesan tidak didukung]".to_owned()))
+            Some(plain_message("unsupported", "[Pesan tidak didukung]"))
         );
     }
 

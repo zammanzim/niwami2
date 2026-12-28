@@ -1,5 +1,7 @@
 ﻿//! Small formatting and identity helpers shared across layers.
 
+use std::path::{Path, PathBuf};
+
 use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
 
 /// Current Unix time in seconds.
@@ -112,6 +114,90 @@ pub fn preview_line(body: &str) -> String {
     preview
 }
 
+/// Human-readable file size (`1,2 MB`, `340 KB`, `512 B`).
+pub fn human_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let value = bytes as f64;
+    if value >= GB {
+        format!("{:.1} GB", value / GB).replace('.', ",")
+    } else if value >= MB {
+        format!("{:.1} MB", value / MB).replace('.', ",")
+    } else if value >= KB {
+        format!("{:.0} KB", value / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Media duration label (`0:42`, `12:05`, `1:02:03`); empty for zero.
+pub fn format_duration(seconds: u32) -> String {
+    if seconds == 0 {
+        return String::new();
+    }
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    let secs = seconds % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{secs:02}")
+    } else {
+        format!("{minutes}:{secs:02}")
+    }
+}
+
+/// Opens the file picker for an outgoing photo or document. Only Windows
+/// ships the native dialog; other targets report "no file chosen".
+#[cfg(windows)]
+pub fn pick_media_file() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Pilih foto atau dokumen")
+        .add_filter("Foto", &["jpg", "jpeg", "png", "webp"])
+        .add_filter(
+            "Dokumen",
+            &[
+                "pdf", "txt", "md", "csv", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "zip",
+                "rar", "7z", "mp3", "m4a", "wav", "mp4", "mov", "gif",
+            ],
+        )
+        .add_filter("Semua berkas", &["*"])
+        .pick_file()
+}
+
+#[cfg(not(windows))]
+pub fn pick_media_file() -> Option<PathBuf> {
+    None
+}
+
+/// Opens a cached media file with the default Windows application.
+///
+/// The path is always a hashed cache file under the app's media folder, so
+/// passing it through `cmd /C start ""` cannot inject shell syntax.
+#[cfg(windows)]
+pub fn open_path(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    Command::new("cmd")
+        .args(["/C", "start", ""])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map(|_| ())
+}
+
+#[cfg(not(windows))]
+pub fn open_path(_path: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "hanya tersedia di Windows",
+    ))
+}
+
 /// Initials shown inside a coloured avatar circle.
 pub fn initials(title: &str) -> String {
     let mut letters = title
@@ -155,5 +241,16 @@ mod tests {
     fn epoch_is_not_rendered_as_a_date() {
         assert_eq!(clock_time(0), "");
         assert_eq!(day_label(0), "");
+    }
+
+    #[test]
+    fn sizes_and_durations_are_compact_indonesian_labels() {
+        assert_eq!(human_size(512), "512 B");
+        assert_eq!(human_size(2 * 1024), "2 KB");
+        assert_eq!(human_size(1_572_864), "1,5 MB");
+        assert_eq!(format_duration(0), "");
+        assert_eq!(format_duration(42), "0:42");
+        assert_eq!(format_duration(725), "12:05");
+        assert_eq!(format_duration(3723), "1:02:03");
     }
 }

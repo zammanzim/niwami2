@@ -141,9 +141,29 @@ impl Backend {
                 chat_id: chat_id.clone(),
                 message_id: message_id.clone(),
             },
+            Action::DownloadMedia {
+                chat_id,
+                message_id,
+            } => worker::Command::DownloadMedia {
+                chat_id: chat_id.clone(),
+                message_id: message_id.clone(),
+            },
+            Action::SendMedia {
+                chat_id,
+                path,
+                caption,
+            } => worker::Command::SendMedia {
+                chat_id: chat_id.clone(),
+                path: path.clone(),
+                caption: caption.clone(),
+            },
             Action::Logout => worker::Command::Logout,
             Action::Reconnect => worker::Command::Reconnect,
-            Action::Copy(_) | Action::AskLogout | Action::CancelLogout | Action::DismissError
+            Action::Copy(_)
+            | Action::OpenPath(_)
+            | Action::AskLogout
+            | Action::CancelLogout
+            | Action::DismissError
             | Action::Quit => return,
         };
         let _ = self.commands.send(command);
